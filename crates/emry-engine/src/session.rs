@@ -21,7 +21,7 @@
 //! ([`Event::Alert`]) has a home in the event stream.
 
 use crate::anomaly::AnomalyDetector;
-use crate::processor::Processor;
+use crate::processor::{DerivedMetric, Processor};
 use crate::stats::Ema;
 use crate::throughput::Throughput;
 use emry_core::{
@@ -107,37 +107,24 @@ impl Engine {
         } = config;
 
         let mut registry = MetricRegistry::new();
+        let mut detectors = Vec::new();
+        let mut smoothers = Vec::new();
         for name in &metric_names {
-            registry.register(name);
-        }
-        let registry = Arc::new(Mutex::new(registry));
-
-        let detectors = if detect_anomalies {
-            metric_names
-                .iter()
-                .map(|name| {
-                    let id = registry.lock().expect("registry poisoned").register(name);
-                    AnomalyDetector::new(id, capitalize(name))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Derived-metric processors. Their outputs are published to the bus for
-        // live observers but not persisted (they are recomputable from the raw
-        // logs, which keeps events.jsonl / metrics.jsonl clean).
-        let mut processors: Vec<Box<dyn Processor>> = Vec::new();
-        if let Some(alpha) = smoothing {
-            let mut reg = registry.lock().expect("registry poisoned");
-            for name in &metric_names {
-                let id = reg.register(name);
-                processors.push(Box::new(Ema::new(id, format!("{name}_ema"), alpha)));
+            let id = registry.register(name);
+            if detect_anomalies {
+                detectors.push((id, AnomalyDetector::new(id, capitalize(name))));
+            }
+            if let Some(alpha) = smoothing {
+                smoothers.push((id, Ema::new(id, format!("{name}_ema"), alpha)));
             }
         }
-        if track_throughput {
-            processors.push(Box::new(Throughput::new(total_steps, 64)));
-        }
+        let first_values = if detectors.is_empty() && smoothers.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; registry.len()]
+        };
+        let registry = Arc::new(Mutex::new(registry));
+        let throughput = track_throughput.then(|| Throughput::new(total_steps, 64));
 
         let sink = JsonlSink::spawn(&run_dir)?;
         let bus = Arc::new(EventBus::new());
@@ -183,7 +170,9 @@ impl Engine {
             sink,
             registry: Arc::clone(&registry),
             detectors,
-            processors,
+            smoothers,
+            throughput,
+            first_values,
             stop: Arc::clone(&stop),
         };
         let handle = std::thread::spawn(move || worker.run());
@@ -390,8 +379,10 @@ struct Worker {
     bus: Arc<EventBus>,
     sink: JsonlSink,
     registry: Arc<Mutex<MetricRegistry>>,
-    detectors: Vec<AnomalyDetector>,
-    processors: Vec<Box<dyn Processor>>,
+    detectors: Vec<(MetricId, AnomalyDetector)>,
+    smoothers: Vec<(MetricId, Ema)>,
+    throughput: Option<Throughput>,
+    first_values: Vec<Option<f64>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -425,39 +416,45 @@ impl Worker {
         self.sink.write_event(event.clone());
         self.bus.publish(event);
 
-        if let Some(record) = self.metric_record(event) {
-            self.sink.write_metric(record);
-        }
+        let Some(record) = self.index_metrics(event) else {
+            return;
+        };
+        let (step, epoch, phase) = (record.step, record.epoch, record.phase);
+        self.sink.write_metric(record);
 
-        for detector in &mut self.detectors {
-            for alert in detector.detect(event) {
+        // Preserve configuration order, including multiple observers of the same id.
+        let sample = |id: MetricId| {
+            self.first_values[usize::from(id.index())].map(|value| Event::Metric {
+                id,
+                value,
+                step,
+                epoch,
+                phase,
+            })
+        };
+        for (id, detector) in &mut self.detectors {
+            let Some(metric) = sample(*id) else { continue };
+            for alert in detector.detect(&metric) {
                 let alert_event = Event::Alert(alert);
                 self.sink.write_event(alert_event.clone());
                 self.bus.publish(&alert_event);
             }
         }
 
-        self.publish_derived(event);
+        // Derived values go only to the bus. Throughput sees the entire step once.
+        let mut derived = Vec::new();
+        for (id, ema) in &mut self.smoothers {
+            if let Some(metric) = sample(*id) {
+                derived.extend(ema.on_event(&metric));
+            }
+        }
+        if let Some(throughput) = &mut self.throughput {
+            derived.extend(throughput.on_event(event));
+        }
+        self.publish_derived(step, epoch, phase, derived);
     }
 
-    /// Runs the derived-metric processors and publishes their outputs to the bus
-    /// (live observers only — not persisted; see `Engine::start`).
-    ///
-    /// A derived batch carries the triggering event's `step`/`epoch`/`phase` and
-    /// is an ordinary [`Event::MetricsBatch`] — bus observers cannot distinguish
-    /// it from a raw one. That is fine for the only consumers (live TUI/web
-    /// display, which treat every metric uniformly); the persisted audit/metric
-    /// logs come from the worker's direct `sink` writes, not the bus, so they are
-    /// never contaminated by derived values.
-    fn publish_derived(&mut self, event: &Event) {
-        let Some((step, epoch, phase)) = step_context(event) else {
-            return; // processors only emit for metric events
-        };
-        let derived: Vec<_> = self
-            .processors
-            .iter_mut()
-            .flat_map(|p| p.on_event(event))
-            .collect();
+    fn publish_derived(&self, step: u64, epoch: u32, phase: Phase, derived: Vec<DerivedMetric>) {
         if derived.is_empty() {
             return;
         }
@@ -483,28 +480,37 @@ impl Worker {
         });
     }
 
-    /// Builds a wide [`MetricRecord`] (resolved names) from a metric event.
-    fn metric_record(&self, event: &Event) -> Option<MetricRecord> {
-        let (step, epoch, phase, pairs): (u64, u32, Phase, Vec<(MetricId, f64)>) = match event {
+    /// Resolve the log row and index the first value for each configured metric in one pass.
+    fn index_metrics(&mut self, event: &Event) -> Option<MetricRecord> {
+        let single;
+        let (step, epoch, phase, pairs) = match event {
             Event::Metric {
                 id,
                 value,
                 step,
                 epoch,
                 phase,
-            } => (*step, *epoch, *phase, vec![(*id, *value)]),
+            } => {
+                single = [(*id, *value)];
+                (*step, *epoch, *phase, single.as_slice())
+            }
             Event::MetricsBatch {
                 step,
                 epoch,
                 phase,
                 values,
-            } => (*step, *epoch, *phase, values.clone()),
+            } => (*step, *epoch, *phase, values.as_slice()),
             _ => return None,
         };
 
+        self.first_values.fill(None);
         let reg = self.registry.lock().expect("registry poisoned");
         let mut values = BTreeMap::new();
-        for (id, value) in pairs {
+        for &(id, value) in pairs {
+            // Observers use the first occurrence. Logs keep the last, including late ids.
+            if let Some(slot) = self.first_values.get_mut(usize::from(id.index())) {
+                slot.get_or_insert(value);
+            }
             if let Some(name) = reg.name(id) {
                 values.insert(name.to_owned(), value);
             }
@@ -515,19 +521,6 @@ impl Worker {
             phase,
             values,
         })
-    }
-}
-
-/// The `(step, epoch, phase)` of a metric event, or `None` for other events.
-fn step_context(event: &Event) -> Option<(u64, u32, Phase)> {
-    match event {
-        Event::Metric {
-            step, epoch, phase, ..
-        }
-        | Event::MetricsBatch {
-            step, epoch, phase, ..
-        } => Some((*step, *epoch, *phase)),
-        _ => None,
     }
 }
 
@@ -769,6 +762,100 @@ mod tests {
         let metrics = lines(&dir.path().join(METRICS_FILE));
         assert_eq!(metrics.len(), 10);
         assert!(metrics.iter().all(|l| !l.contains("loss_ema")));
+    }
+
+    #[test]
+    fn batches_use_first_values_for_observers_and_last_values_for_logs() {
+        let dir = TempDir::new();
+        let mut cfg = config(dir.path());
+        cfg.metric_names.push("loss".into());
+        cfg.smoothing = Some(0.5);
+        cfg.track_throughput = false;
+        let mut run = Engine::start(cfg).expect("start run");
+        let observer = run.bus().subscribe();
+        let loss = run.register("loss");
+        let lr = run.register("lr");
+        let late = run.register("late");
+        let loss_ema = run.register("loss_ema");
+        let lr_ema = run.register("lr_ema");
+        run.set_epoch(7);
+        run.set_phase(Phase::Eval);
+        run.emit(&[
+            (lr, f64::NAN),
+            (loss, 2.0),
+            (loss, 9.0),
+            (lr, 0.5),
+            (late, 5.0),
+        ]);
+        run.emit(&[(lr, 1.0)]);
+        run.emit(&[(lr, 2.0), (loss, 4.0)]);
+        run.finish().expect("flush logs");
+
+        let rows = lines(&dir.path().join(METRICS_FILE));
+        let first: MetricRecord = serde_json::from_str(&rows[0]).expect("first row");
+        assert_eq!(first.values.get("loss"), Some(&9.0));
+        assert_eq!(first.values.get("lr"), Some(&0.5));
+        assert_eq!(first.values.get("late"), Some(&5.0));
+
+        let batch = |step, values| {
+            Some(Event::MetricsBatch {
+                step,
+                epoch: 7,
+                phase: Phase::Eval,
+                values,
+            })
+        };
+        let mut events = observer
+            .try_iter()
+            .skip_while(|e| !matches!(e, Event::MetricsBatch { .. }));
+        assert!(matches!(
+            events.next(),
+            Some(Event::MetricsBatch { step: 0, .. })
+        ));
+        assert!(matches!(events.next(), Some(Event::Alert(alert)) if alert.step == Some(0)));
+        assert_eq!(
+            events.next(),
+            batch(0, vec![(loss_ema, 2.0), (loss_ema, 2.0)])
+        );
+        assert_eq!(events.next(), batch(1, vec![(lr, 1.0)]));
+        assert_eq!(events.next(), batch(1, vec![(lr_ema, 1.0)]));
+        assert_eq!(events.next(), batch(2, vec![(lr, 2.0), (loss, 4.0)]));
+        let expected = vec![(loss_ema, 3.0), (lr_ema, 1.5), (loss_ema, 3.0)];
+        assert_eq!(events.next(), batch(2, expected));
+    }
+
+    #[test]
+    fn single_metric_announces_ema_before_its_first_value_without_detectors() {
+        let dir = TempDir::new();
+        let mut cfg = config(dir.path());
+        cfg.detect_anomalies = false;
+        cfg.track_throughput = false;
+        let mut run = Engine::start(cfg).expect("start run");
+        let observer = run.bus().subscribe();
+        let id = run.register("loss");
+        let metric = Event::Metric {
+            id,
+            value: 1.0,
+            step: 0,
+            epoch: 0,
+            phase: Phase::Train,
+        };
+        run.producer.push(metric.clone()).expect("enqueue metric");
+        run.finish().expect("flush logs");
+
+        let mut events = observer
+            .try_iter()
+            .skip_while(|e| !matches!(e, Event::Metric { .. }));
+        assert_eq!(events.next(), Some(metric));
+        let Some(Event::MetricsRegistered { names }) = events.next() else {
+            panic!("expected EMA announcement");
+        };
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].1, "loss_ema");
+        assert!(
+            matches!(events.next(), Some(Event::MetricsBatch { values, .. })
+            if values == [(names[0].0, 1.0)])
+        );
     }
 
     #[test]
