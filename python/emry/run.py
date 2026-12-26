@@ -89,9 +89,11 @@ class Run:
         self._stage: Optional[str] = None
         self._finished = False
         self._gpu = _resolve_gpu(gpu)
-        from emry.alerts import resolve as _resolve_notifier
+        self._notifier = None
+        if alert_webhook is not None:
+            from emry.alerts import resolve as _resolve_notifier
 
-        self._notifier = _resolve_notifier(alert_webhook, project=project)
+            self._notifier = _resolve_notifier(alert_webhook, project=project)
 
     @property
     def step(self) -> int:
@@ -213,12 +215,13 @@ def _resolve_gpu(gpu: object) -> "Optional[GpuSampler]":
     `True`/`"on"` forces it; `False`/`"off"`/`None` disables. An already-built
     `GpuSampler` is passed through (for tests).
     """
+    if gpu is None or gpu is False or (isinstance(gpu, str) and gpu.lower() == "off"):
+        return None
+
     from emry.gpu import GpuSampler
 
     if isinstance(gpu, GpuSampler):
         return gpu
-    if gpu is None or gpu is False:
-        return None
     if gpu is True or (isinstance(gpu, str) and gpu.lower() == "on"):
         return GpuSampler()
     if isinstance(gpu, str) and gpu.lower() == "auto":

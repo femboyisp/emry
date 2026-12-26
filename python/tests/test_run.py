@@ -1,6 +1,7 @@
 """Tests for the emry.run() API and the pure-Python JSONL backend."""
 
 import json
+import sys
 
 import pytest
 
@@ -147,6 +148,16 @@ def test_run_factory_uses_injected_backend():
     assert isinstance(r, Run)
     assert r.config == {"lr": 1e-3}
     assert r.metrics == ["loss"]
+
+
+@pytest.mark.parametrize("gpu", [False, None, "OFF"])
+def test_disabled_integrations_need_no_imports(monkeypatch, gpu):
+    monkeypatch.delenv("EMRY_ALERT_WEBHOOK", raising=False)
+    monkeypatch.setitem(sys.modules, "emry.gpu", None)
+    monkeypatch.setitem(sys.modules, "emry.alerts", None)
+    with run("p", backend=NullBackend(), gpu=gpu) as r:
+        r.emit(loss=1.0)
+    assert r.step == 1
 
 
 def test_null_backend_runs_clean():
