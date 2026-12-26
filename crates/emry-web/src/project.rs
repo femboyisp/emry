@@ -8,12 +8,15 @@
 //! `emry-web` stays free of `emry-store`: the caller (the CLI) loads the runs
 //! and passes them in as these serializable types.
 
-use axum::response::{Html, IntoResponse, Json};
+use axum::body::Bytes;
+use axum::http::{header::CONTENT_TYPE, StatusCode};
+use axum::response::Html;
 use axum::routing::get;
-use axum::{extract::State, Router};
+use axum::Router;
 use serde::Serialize;
+use std::future::ready;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// One metric's series within a run.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -46,15 +49,19 @@ const PROJECT_HTML: &str = include_str!("project.html");
 
 /// Builds the project-dashboard router over an immutable [`Project`] snapshot.
 pub fn app_project(project: Arc<Project>) -> Router {
+    // The first request consumes the snapshot. Router clones share the encoded bytes.
+    let snapshot = Arc::new(LazyLock::new(move || {
+        serde_json::to_vec(project.as_ref())
+            .map(|bytes| ([(CONTENT_TYPE, "application/json")], Bytes::from(bytes)))
+            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+    }));
     Router::new()
         .route("/", get(|| async { Html(PROJECT_HTML) }))
         .route("/healthz", get(|| async { "ok" }))
-        .route("/project", get(project_json))
-        .with_state(project)
-}
-
-async fn project_json(State(project): State<Arc<Project>>) -> impl IntoResponse {
-    Json((*project).clone())
+        .route(
+            "/project",
+            get(move || ready(LazyLock::force(&snapshot).clone())),
+        )
 }
 
 /// Binds `addr` and serves the project dashboard (a static snapshot of `project`),
@@ -83,7 +90,7 @@ pub async fn serve_project(
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{Method, Request};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -102,19 +109,35 @@ mod tests {
 
     #[tokio::test]
     async fn project_route_serves_the_snapshot() {
-        let resp = app_project(Arc::new(sample()))
-            .oneshot(
-                Request::builder()
-                    .uri("/project")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json = std::str::from_utf8(&body).unwrap();
-        assert!(json.contains("llama_20260101_120000") && json.contains("\"loss\""));
+        let mut project = sample();
+        project.runs[0].metrics[0].values[1] = f64::NAN;
+        let expected = serde_json::to_vec(&project).expect("project is serializable");
+        let project = Arc::new(project);
+        let raw = Arc::downgrade(&project);
+        let app = app_project(project);
+        assert!(raw.upgrade().is_some(), "encoding must be lazy");
+
+        for method in [Method::GET, Method::GET, Method::HEAD] {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri("/project")
+                .body(Body::empty())
+                .expect("valid project request");
+            let resp = app
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("infallible route");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()[CONTENT_TYPE], "application/json");
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            if method == Method::HEAD {
+                assert!(body.is_empty(), "HEAD must omit the JSON body");
+            } else {
+                assert_eq!(body.as_ref(), expected.as_slice());
+            }
+            assert!(raw.upgrade().is_none(), "release the original series");
+        }
     }
 
     #[tokio::test]
