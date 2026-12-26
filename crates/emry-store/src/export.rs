@@ -33,10 +33,14 @@ pub fn export_csv<W: Write>(path: &Path, out: &mut W) -> Result<usize, EmryError
     let file = resolve_metrics(path);
     let columns = scan_columns(&file)?;
 
-    // Header.
-    let mut header = vec!["step".to_string(), "epoch".to_string(), "phase".to_string()];
-    header.extend(columns.iter().cloned());
-    write_row(out, &header)?;
+    // Reuse one record buffer so even unbuffered writers get a whole row at once.
+    let mut row = b"step,epoch,phase".to_vec();
+    for col in &columns {
+        row.push(b',');
+        row.extend_from_slice(escape(col).as_bytes());
+    }
+    row.push(b'\n');
+    out.write_all(&row)?;
 
     // Pass 2: re-stream the file, one CSV row per record, blank cells for
     // metrics absent from a row.
@@ -48,18 +52,22 @@ pub fn export_csv<W: Write>(path: &Path, out: &mut W) -> Result<usize, EmryError
             continue;
         }
         let record: MetricRecord = serde_json::from_str(trimmed)?;
-        let mut fields = vec![
-            record.step.to_string(),
-            record.epoch.to_string(),
-            phase_str(record.phase),
-        ];
+        row.clear();
+        write!(
+            row,
+            "{},{},{}",
+            record.step,
+            record.epoch,
+            escape(&phase_str(record.phase))
+        )?;
         for col in &columns {
-            match record.values.get(col) {
-                Some(value) => fields.push(value.to_string()),
-                None => fields.push(String::new()),
+            row.push(b',');
+            if let Some(value) = record.values.get(col) {
+                write!(row, "{value}")?;
             }
         }
-        write_row(out, &fields)?;
+        row.push(b'\n');
+        out.write_all(&row)?;
         rows += 1;
     }
     Ok(rows)
@@ -233,19 +241,6 @@ fn phase_str(phase: emry_core::Phase) -> String {
         .unwrap_or_default()
 }
 
-/// Writes one CSV record: comma-separated, LF-terminated, fields quoted (per
-/// RFC 4180 escaping) only when they contain a comma, quote, CR, or LF.
-fn write_row<W: Write>(out: &mut W, fields: &[String]) -> Result<(), EmryError> {
-    for (i, field) in fields.iter().enumerate() {
-        if i > 0 {
-            out.write_all(b",")?;
-        }
-        out.write_all(escape(field).as_bytes())?;
-    }
-    out.write_all(b"\n")?;
-    Ok(())
-}
-
 /// Quotes and escapes a CSV field if it contains a delimiter, quote, or newline.
 fn escape(field: &str) -> std::borrow::Cow<'_, str> {
     if field.contains([',', '"', '\n', '\r']) {
@@ -261,6 +256,7 @@ mod tests {
     use crate::test_util::TempRunDir;
     use emry_core::Phase;
     use std::collections::BTreeMap;
+    use std::io;
 
     fn write_metrics(dir: &Path, lines: &[&str]) {
         let mut text = String::new();
@@ -313,7 +309,7 @@ mod tests {
     #[test]
     fn quotes_fields_needing_escaping() {
         let mut values = BTreeMap::new();
-        values.insert("weird,name".to_string(), 1.5);
+        values.insert("weird,\"name\"\r\n".to_string(), 1.5);
         let record = MetricRecord {
             step: 0,
             epoch: 0,
@@ -327,7 +323,69 @@ mod tests {
         )
         .unwrap();
         let (_, csv) = csv_of(dir.path());
-        assert!(csv.lines().next().unwrap().contains("\"weird,name\""));
+        assert_eq!(
+            csv,
+            "step,epoch,phase,\"weird,\"\"name\"\"\r\n\"\n0,0,TRAIN,1.5\n"
+        );
+    }
+
+    #[test]
+    fn writes_whole_records_and_retries_short_writes() {
+        struct Sink {
+            limit: usize,
+            calls: usize,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                let len = buf.len().min(self.limit);
+                self.bytes.extend_from_slice(&buf[..len]);
+                Ok(len)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("the caller owns flushing")
+            }
+        }
+
+        let dir = TempRunDir::new();
+        write_metrics(
+            dir.path(),
+            &[
+                r#"{"step":0,"epoch":0,"phase":"TRAIN","values":{"x":-0.5}}"#,
+                r#"{"step":1,"epoch":0,"phase":"EVAL","values":{}}"#,
+            ],
+        );
+        for limit in [usize::MAX, 2] {
+            let mut sink = Sink {
+                limit,
+                calls: 0,
+                bytes: Vec::new(),
+            };
+            assert_eq!(export_csv(dir.path(), &mut sink).expect("valid input"), 2);
+            assert_eq!(
+                sink.bytes.as_slice(),
+                b"step,epoch,phase,x\n0,0,TRAIN,-0.5\n1,0,EVAL,\n"
+            );
+            if limit == usize::MAX {
+                assert_eq!(sink.calls, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn propagates_write_failure_mid_record() {
+        let dir = TempRunDir::new();
+        write_metrics(
+            dir.path(),
+            &[r#"{"step":0,"epoch":0,"phase":"TRAIN","values":{}}"#],
+        );
+        let mut bytes = [0; 19];
+        let err = export_csv(dir.path(), &mut bytes.as_mut_slice()).expect_err("output is full");
+        assert!(matches!(err, EmryError::Io(e) if e.kind() == io::ErrorKind::WriteZero));
+        assert_eq!(&bytes, b"step,epoch,phase\n0,");
     }
 
     #[test]
