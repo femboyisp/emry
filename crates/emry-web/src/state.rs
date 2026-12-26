@@ -7,7 +7,7 @@
 
 use emry_core::{Event, MetricId, Severity};
 use serde::Serialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 const DEFAULT_HISTORY: usize = 2048;
 const DEFAULT_ALERTS: usize = 16;
@@ -115,16 +115,8 @@ impl WebState {
             Event::RunStarted(meta) => self.project.clone_from(&meta.project),
             Event::Metric {
                 id, value, step, ..
-            } => {
-                self.step = *step;
-                self.record(*id, *value, *step);
-            }
-            Event::MetricsBatch { step, values, .. } => {
-                self.step = *step;
-                for (id, value) in values {
-                    self.record(*id, *value, *step);
-                }
-            }
+            } => self.record(*step, &[(*id, *value)]),
+            Event::MetricsBatch { step, values, .. } => self.record(*step, values),
             Event::PhaseChange(phase) => {
                 self.phase = phase_str(*phase);
                 self.phases.push_back(PhaseSpan {
@@ -169,26 +161,51 @@ impl WebState {
         }
     }
 
-    fn record(&mut self, id: MetricId, value: f64, step: u64) {
-        let label = self.label_for(id);
-        let view = if let Some(v) = self.metrics.iter_mut().find(|m| m.id == id.index()) {
-            v
-        } else {
-            self.metrics.push(WebMetric {
-                id: id.index(),
-                label,
-                latest: value,
-                history: VecDeque::new(),
-                steps: VecDeque::new(),
-            });
-            self.metrics.last_mut().expect("just pushed")
-        };
-        view.latest = value;
-        view.history.push_back(value);
-        view.steps.push_back(step);
-        if view.history.len() > DEFAULT_HISTORY {
-            view.history.pop_front();
-            view.steps.pop_front();
+    fn record(&mut self, step: u64, values: &[(MetricId, f64)]) {
+        self.step = step;
+        // Only pay for an index after scanning the equivalent of 32 full passes.
+        // Keep it local because callers can edit the public vector between events.
+        let mut scan_budget = 32 * self.metrics.len().max(32);
+        let mut positions = HashMap::new();
+        let mut previous = None;
+        for &(id, value) in values {
+            let slot = if let Some((_, slot)) = previous.filter(|&(last, _)| last == id) {
+                slot
+            } else if scan_budget == 0 {
+                if positions.is_empty() {
+                    positions.reserve(self.metrics.len());
+                    for (i, metric) in self.metrics.iter().enumerate() {
+                        positions.entry(metric.id).or_insert(i);
+                    }
+                }
+                *positions.entry(id.index()).or_insert(self.metrics.len())
+            } else {
+                let slot = self
+                    .metrics
+                    .iter()
+                    .position(|m| m.id == id.index())
+                    .unwrap_or(self.metrics.len());
+                scan_budget = scan_budget.saturating_sub(slot);
+                slot
+            };
+            previous = Some((id, slot));
+            if slot == self.metrics.len() {
+                self.metrics.push(WebMetric {
+                    id: id.index(),
+                    label: self.label_for(id),
+                    latest: value,
+                    history: VecDeque::new(),
+                    steps: VecDeque::new(),
+                });
+            }
+            let view = &mut self.metrics[slot];
+            view.latest = value;
+            view.history.push_back(value);
+            view.steps.push_back(step);
+            if view.history.len() > DEFAULT_HISTORY {
+                view.history.pop_front();
+                view.steps.pop_front();
+            }
         }
     }
 
@@ -323,6 +340,65 @@ mod tests {
             s.metrics[0].history.iter().copied().collect::<Vec<_>>(),
             vec![1.0, 0.5]
         );
+    }
+
+    #[test]
+    fn indexed_batches_match_single_updates_after_public_edits() {
+        let mut state = WebState::default();
+        let initial = [(7, 1.0), (3, 2.0), (9, 3.0)];
+        state.apply(&batch(0, &initial));
+        state.metrics.reverse();
+        state.metrics.remove(1);
+        state.metrics.push(state.metrics[0].clone());
+        let mut expected = state.clone();
+        let mut pairs = [(u16::MAX, 4.0), (9, 5.0), (3, 6.0), (9, 7.0)].repeat(256);
+        // Revisit a new ID through the index after another ID breaks the run.
+        pairs.extend([(42, 8.0), (9, 9.0), (42, 10.0)]);
+        state.apply(&batch(1, &pairs));
+        for (id, value) in pairs {
+            expected.apply(&Event::Metric {
+                id: MetricId(id),
+                value,
+                step: 1,
+                epoch: 0,
+                phase: Phase::Train,
+            });
+        }
+        let registered = Event::MetricsRegistered {
+            names: vec![(MetricId(u16::MAX), "loss".into())],
+        };
+        state.apply(&registered);
+        expected.apply(&registered);
+        assert_eq!(state.metrics[2].latest, 3.0);
+        assert_eq!(state.metrics[3].label, "loss");
+        assert_eq!(
+            serde_json::to_vec(&state).expect("serialise batch"),
+            serde_json::to_vec(&expected).expect("serialise single updates")
+        );
+    }
+
+    #[test]
+    fn repeated_ids_in_one_batch_keep_parallel_histories_capped() {
+        let mut state = WebState::default();
+        let cap = u32::try_from(DEFAULT_HISTORY).expect("history cap fits in u32");
+        let values: Vec<_> = (0..cap).map(|i| (8, f64::from(i))).collect();
+        state.apply(&batch(1, &values));
+        state.apply(&batch(2, &[(8, -1.0), (8, -2.0)]));
+        state.apply(&batch(3, &[(8, -3.0)]));
+        assert_eq!(state.metrics.len(), 1);
+        let metric = &state.metrics[0];
+        assert_eq!(metric.history.len(), DEFAULT_HISTORY);
+        assert_eq!(metric.steps.len(), DEFAULT_HISTORY);
+        assert!(metric
+            .history
+            .iter()
+            .copied()
+            .eq((3..cap).map(f64::from).chain([-1.0, -2.0, -3.0])));
+        assert!(metric
+            .steps
+            .iter()
+            .copied()
+            .eq(std::iter::repeat_n(1, DEFAULT_HISTORY - 3).chain([2, 2, 3])));
     }
 
     #[test]
