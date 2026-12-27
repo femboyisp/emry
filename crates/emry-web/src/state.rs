@@ -148,11 +148,28 @@ impl WebState {
                 cap(&mut self.stages, DEFAULT_MARKERS);
             }
             Event::MetricsRegistered { names } => {
+                // As in record(), keep short searches cheap. After 32 full scans,
+                // collect the last name per ID and relabel in one pass.
+                let mut scan_budget = 32 * self.metrics.len().max(32);
+                let mut pending = HashMap::new();
                 for (id, name) in names {
                     self.labels.insert(id.index(), name.clone());
-                    // Relabel any metric already tracked under the `m{id}` fallback.
-                    if let Some(m) = self.metrics.iter_mut().find(|m| m.id == id.index()) {
-                        m.label.clone_from(name);
+                    if scan_budget == 0 {
+                        pending.insert(id.index(), name);
+                    } else if let Some(i) = self.metrics.iter().position(|m| m.id == id.index()) {
+                        self.metrics[i].label.clone_from(name);
+                        scan_budget = scan_budget.saturating_sub(i + 1);
+                    } else {
+                        scan_budget = scan_budget.saturating_sub(self.metrics.len());
+                    }
+                }
+                for metric in &mut self.metrics {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    // Only the first occurrence of a public ID gets relabelled.
+                    if let Some(name) = pending.remove(&metric.id) {
+                        metric.label.clone_from(name);
                     }
                 }
             }
@@ -410,6 +427,36 @@ mod tests {
             names: vec![(MetricId(0), "loss".into())],
         });
         assert_eq!(s.metrics[0].label, "loss"); // relabeled from the name table
+    }
+
+    #[test]
+    fn bulk_registration_matches_single_names_after_public_edits() {
+        let mut state = WebState::default();
+        state.apply(&batch(0, &[(7, 1.0), (u16::MAX, 2.0)]));
+        state.metrics.reverse();
+        state.metrics.push(state.metrics[0].clone());
+        let mut expected = state.clone();
+        let mut names = vec![(MetricId(3), String::from("unknown")); 512];
+        names.extend([
+            (MetricId(u16::MAX), "first".into()),
+            (MetricId(7), "loss".into()),
+            (MetricId(u16::MAX), "last".into()),
+            (MetricId(3), "future".into()),
+        ]);
+        for pair in &names {
+            expected.apply(&Event::MetricsRegistered {
+                names: vec![pair.clone()],
+            });
+        }
+        state.apply(&Event::MetricsRegistered { names });
+        let next = batch(1, &[(3, 4.0)]);
+        state.apply(&next);
+        expected.apply(&next);
+        assert_eq!(state.labels, expected.labels);
+        assert_eq!(
+            serde_json::to_vec(&state).expect("serialise bulk registration"),
+            serde_json::to_vec(&expected).expect("serialise single registrations")
+        );
     }
 
     #[test]
