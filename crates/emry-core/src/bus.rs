@@ -72,13 +72,21 @@ impl EventBus {
     pub fn publish(&self, event: &Event) -> usize {
         let mut subscribers = self.subscribers.lock().expect("event bus mutex poisoned");
         let mut dropped_now: u64 = 0;
-        subscribers.retain(|tx| match tx.try_send(event.clone()) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                dropped_now += 1;
-                true
+        let mut unsent = None;
+        subscribers.retain(|tx| {
+            let message = unsent.take().unwrap_or_else(|| event.clone());
+            match tx.try_send(message) {
+                Ok(()) => true,
+                Err(TrySendError::Full(message)) => {
+                    unsent = Some(message);
+                    dropped_now += 1;
+                    true
+                }
+                Err(TrySendError::Disconnected(message)) => {
+                    unsent = Some(message);
+                    false
+                }
             }
-            Err(TrySendError::Disconnected(_)) => false,
         });
         if dropped_now > 0 {
             self.dropped.fetch_add(dropped_now, Ordering::Relaxed);
@@ -175,6 +183,23 @@ mod tests {
         assert_eq!(bus.publish(&metric(3)), 1);
         assert_eq!(bus.dropped(), 2);
         assert_eq!(bus.subscriber_count(), 1);
+    }
+
+    #[test]
+    fn failed_sends_do_not_skip_later_subscribers() {
+        let bus = EventBus::new();
+        let slow = bus.subscribe_with_capacity(1);
+        bus.publish(&metric(1));
+        let first = bus.subscribe_with_capacity(1);
+        let _waiting = bus.subscribe_with_capacity(0);
+        drop(bus.subscribe_with_capacity(1));
+        let last = bus.subscribe_with_capacity(1);
+
+        assert_eq!(bus.publish(&metric(2)), 4);
+        assert_eq!(bus.dropped(), 2);
+        assert_eq!(slow.try_recv(), Ok(metric(1)));
+        assert_eq!(first.try_recv(), Ok(metric(2)));
+        assert_eq!(last.try_recv(), Ok(metric(2)));
     }
 
     #[test]
