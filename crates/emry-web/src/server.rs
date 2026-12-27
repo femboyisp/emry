@@ -12,15 +12,19 @@
 use crate::baseline::Baseline;
 use crate::security::{serve_router, Role, WebSecurity};
 use crate::state::WebState;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::response::{Html, IntoResponse, Json};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use axum::Router;
 use crossbeam_channel::Receiver;
 use emry_core::{Event, MetricId};
+use std::future::ready;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 /// WebSocket push interval (10 Hz).
@@ -30,8 +34,7 @@ pub const PUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// event-draining task).
 pub type SharedState = Arc<Mutex<WebState>>;
 
-/// Application state shared across routes: the live dashboard state plus an
-/// optional, immutable comparison baseline (served once over `/baseline`).
+/// Live dashboard state and immutable comparison baseline for [`app_with_baseline`].
 #[derive(Clone)]
 pub struct AppState {
     /// Live dashboard state, drained from the event bus.
@@ -51,15 +54,21 @@ pub fn app(state: SharedState) -> Router {
 /// Builds the router over a shared state and a comparison `baseline` exposed at
 /// `/baseline`.
 pub fn app_with_baseline(state: SharedState, baseline: Arc<Baseline>) -> Router {
+    // The first request consumes the baseline. Router clones share the encoded bytes.
+    let snapshot = Arc::new(LazyLock::new(move || {
+        serde_json::to_vec(baseline.as_ref())
+            .map(|bytes| ([(CONTENT_TYPE, "application/json")], Bytes::from(bytes)))
+            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+    }));
     Router::new()
         .route("/", get(index))
         .route("/healthz", get(healthz))
-        .route("/baseline", get(baseline_handler))
+        .route(
+            "/baseline",
+            get(move || ready(LazyLock::force(&snapshot).clone())),
+        )
         .route("/ws", get(ws_handler))
-        .with_state(AppState {
-            live: state,
-            baseline,
-        })
+        .with_state(state)
 }
 
 async fn index() -> Html<&'static str> {
@@ -70,12 +79,8 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-async fn baseline_handler(State(state): State<AppState>) -> Json<Baseline> {
-    Json((*state.baseline).clone())
-}
-
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| ws_loop(socket, state.live))
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<SharedState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| ws_loop(socket, state))
 }
 
 async fn ws_loop(mut socket: WebSocket, state: SharedState) {
@@ -188,7 +193,7 @@ pub async fn serve_with_baseline(
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{Method, Request};
     use emry_core::{MetricId, Phase};
     use http_body_util::BodyExt;
     use tower::ServiceExt; // for `oneshot`
@@ -246,44 +251,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn baseline_route_serves_loaded_series() {
-        use crate::baseline::{Baseline, BaselineSeries};
-        let baseline = Baseline {
+    async fn baseline_route_shares_bytes_only_within_one_router() {
+        use crate::baseline::BaselineSeries;
+        use axum::http::header::CONTENT_LENGTH;
+
+        async fn fetch(router: Router, method: Method, expected_len: usize) -> Bytes {
+            let request = Request::builder()
+                .method(method)
+                .uri("/baseline")
+                .body(Body::empty())
+                .expect("baseline request");
+            let resp = router.oneshot(request).await.expect("baseline route");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()[CONTENT_TYPE], "application/json");
+            if let Some(length) = resp.headers().get(CONTENT_LENGTH) {
+                assert_eq!(length, expected_len.to_string().as_str());
+            }
+            resp.into_body().collect().await.expect("body").to_bytes()
+        }
+
+        let baseline = Arc::new(Baseline {
             metrics: vec![BaselineSeries {
                 label: "loss".into(),
                 steps: vec![0, 1],
                 values: vec![1.0, 0.5],
             }],
-        };
-        let resp = app_with_baseline(shared(), Arc::new(baseline))
-            .oneshot(
-                Request::builder()
-                    .uri("/baseline")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        });
+        let expected = serde_json::to_vec(baseline.as_ref()).expect("serializable baseline");
+        let source = Arc::downgrade(&baseline);
+        let state = shared();
+        let router = app_with_baseline(state.clone(), baseline);
+        let health = Request::get("/healthz")
+            .body(Body::empty())
+            .expect("request");
+        let resp = router.clone().oneshot(health).await.expect("health check");
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json = std::str::from_utf8(&body).unwrap();
-        assert!(json.contains("\"loss\"") && json.contains("\"values\""));
+        assert!(source.upgrade().is_some(), "health must stay lazy");
+
+        let first = fetch(router.clone(), Method::GET, expected.len()).await;
+        assert_eq!(first.as_ref(), expected.as_slice());
+        assert!(source.upgrade().is_none(), "release the source");
+        let head = fetch(router.clone(), Method::HEAD, expected.len()).await;
+        assert!(head.is_empty(), "HEAD must omit the JSON body");
+        let default_json = r#"{"metrics":[]}"#;
+        let empty = fetch(app(state), Method::GET, default_json.len()).await;
+        assert_eq!(empty, default_json);
+        let repeat = fetch(router, Method::GET, expected.len()).await;
+        assert_eq!(repeat, first);
+        assert_eq!(repeat.as_ptr(), first.as_ptr());
     }
 
-    #[tokio::test]
-    async fn baseline_route_empty_by_default() {
-        let resp = app(shared())
-            .oneshot(
-                Request::builder()
-                    .uri("/baseline")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_streams_live_state_after_baseline_request() -> std::io::Result<()> {
+        use std::io::{BufReader, Read, Write};
+        use std::net::TcpStream;
+        use tokio::net::TcpListener;
+
+        let state = shared();
+        let router = app(state.clone());
+        let request = Request::get("/baseline")
+            .body(Body::empty())
+            .expect("baseline request");
+        let resp = router
+            .clone()
+            .oneshot(request)
             .await
-            .unwrap();
+            .expect("baseline route");
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(std::str::from_utf8(&body).unwrap(), r#"{"metrics":[]}"#);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let timeout = Duration::from_secs(3);
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        write!(
+            stream,
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )?;
+        let mut bytes = BufReader::new(stream).bytes().take(4096);
+        for step in [1, 2] {
+            state.lock().expect("live state").step = step;
+            let expected = snapshot_json(&state);
+            let mut received = Vec::new();
+            for byte in bytes.by_ref() {
+                received.push(byte?);
+                if received.ends_with(expected.as_bytes()) {
+                    break;
+                }
+            }
+            if step == 1 {
+                assert!(received.starts_with(b"HTTP/1.1 101 "), "upgrade failed");
+            }
+            assert!(
+                received.ends_with(expected.as_bytes()),
+                "missing step {step}"
+            );
+        }
+        server.abort();
+        Ok(())
     }
 
     #[test]
